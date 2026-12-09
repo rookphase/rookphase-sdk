@@ -1,9 +1,12 @@
-// Command rookphase is the Apache-2.0 zero-dependency offline evidence verifier CLI.
+// Command rookphase is the Apache-2.0 zero-dependency CLI for:
+//   - Offline Ed25519 & SHA-256 compliance receipt verification (`verify-receipt`)
+//   - Privacy-Pact developer workstation & MCP server enrollment (`daemon`)
 //
 // Usage:
 //
 //	rookphase version
 //	rookphase verify-receipt <rookphase-auditor-packet.json>
+//	rookphase daemon [--once] [--workspace <slug>] [--token <rk_api_...>] [--api-url <url>] [--dry-run]
 package main
 
 import (
@@ -18,7 +21,7 @@ import (
 	"time"
 )
 
-const cliVersion = "0.5.0-apache-2.0"
+const cliVersion = "0.6.0-apache-2.0"
 
 type receiptSnapshot struct {
 	Seq           int64     `json:"seq"`
@@ -45,13 +48,15 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version", "--version", "-v":
-		fmt.Printf("rookphase %s (offline Ed25519 & SHA-256 receipt verifier)\n", cliVersion)
+		fmt.Printf("rookphase %s (offline Ed25519 receipt verifier & workstation daemon)\n", cliVersion)
 	case "verify-receipt":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: rookphase verify-receipt <auditor-packet.json>")
 			os.Exit(2)
 		}
 		os.Exit(runVerifyReceiptCommand(os.Args[2]))
+	case "daemon":
+		os.Exit(runDaemonCommand(os.Args[2:]))
 	case "help", "--help", "-h":
 		printUsage()
 	default:
@@ -62,10 +67,11 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("RookPhase Verifier CLI (Apache-2.0) — Offline Cryptographic Receipt Verification")
+	fmt.Println("RookPhase CLI (Apache-2.0) — Offline Receipt Verifier & Workstation Discovery Daemon")
 	fmt.Println("Usage:")
 	fmt.Println("  rookphase version")
 	fmt.Println("  rookphase verify-receipt <auditor-packet.json>")
+	fmt.Println("  rookphase daemon [--once] [--workspace <slug>] [--token <rk_api_...>] [--api-url <url>] [--dry-run]")
 }
 
 func runVerifyReceiptCommand(path string) int {
