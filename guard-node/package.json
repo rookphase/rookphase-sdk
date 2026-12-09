@@ -1,6 +1,6 @@
 {
   "name": "@rookphase/guard",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Fail-open in-app RASP & AI/MCP runtime firewall SDK for Node.js (Apache-2.0)",
   "license": "Apache-2.0",
   "type": "module",
@@ -27,8 +27,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/rookphase/rookphase-sdk.git",
-    "directory": "guard-node"
+    "url": "https://github.com/rookphase/rookphase.git",
+    "directory": "packages/guard"
   },
   "homepage": "https://rookphase.com",
   "keywords": [

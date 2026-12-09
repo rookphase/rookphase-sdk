@@ -4,22 +4,57 @@
 #
 # Telemetry-only Rack middleware (fail-open, non-blocking, Ruby 3.0+ compatible).
 # Aggregates parameterized route templates in memory and flushes a single compact
-# heartbeat payload per flush interval using one fork-safe background worker thread
-# and a reused persistent HTTPS connection.
+# heartbeat payload per flush interval using one fork-safe background worker thread,
+# a reused persistent HTTPS connection, 429/5xx Retry-After backoff with re-merge,
+# and an at_exit weak-reference flush hook.
 #
 # NOTE: This middleware does NOT block HTTP requests. Native in-app RASP blocking
-# is available in the Go, Node.js, Python, Java, and Rust SDKs.
+# is available in the Go, Node.js, and Python SDKs.
 
 require 'json'
 require 'net/http'
 require 'uri'
+require 'weakref'
 
 unless defined?(RookPhaseGuardMiddleware)
   class RookPhaseGuardMiddleware
     DEFAULT_ENDPOINT = 'https://app.rookphase.com/api/v1/guard/ingest'
     FLUSH_INTERVAL_S = 15.0
     MAX_ROUTES       = 100
+    MAX_BACKOFF_S    = 60.0
     SDK_RUNTIME      = 'guard-ruby'
+
+    @instances_mutex = Mutex.new
+    @instances = []
+    @at_exit_installed = false
+
+    class << self
+      def register_for_shutdown(instance)
+        @instances_mutex.synchronize do
+          @instances.reject! { |ref| !ref.weakref_alive? }
+          @instances << WeakRef.new(instance)
+          unless @at_exit_installed
+            @at_exit_installed = true
+            at_exit { shutdown_all }
+          end
+        end
+      rescue StandardError
+        nil
+      end
+
+      def shutdown_all
+        refs = @instances_mutex.synchronize { @instances.dup }
+        refs.each do |ref|
+          next unless ref.weakref_alive?
+
+          begin
+            ref.__getobj__.shutdown(timeout: 1.5)
+          rescue WeakRef::RefError, StandardError
+            nil
+          end
+        end
+      end
+    end
 
     def initialize(app, service:, api_key: ENV.fetch('ROOKPHASE_GUARD_KEY', ''), endpoint: DEFAULT_ENDPOINT,
                    flush_interval: FLUSH_INTERVAL_S, max_routes: MAX_ROUTES, sender: nil)
@@ -36,11 +71,18 @@ unless defined?(RookPhaseGuardMiddleware)
       @worker_pid     = nil
       @worker         = nil
       @stopped        = false
+      @backoff_until  = 0.0
+      self.class.register_for_shutdown(self)
     end
 
     def call(env)
       status, headers, body = @app.call(env)
-      record_route(route_template(env))
+      begin
+        record_route(route_template(env))
+      rescue StandardError
+        # Strict fail-open invariant: telemetry errors (including ThreadError) never affect customer traffic.
+        nil
+      end
       [status, headers, body]
     end
 
@@ -52,9 +94,10 @@ unless defined?(RookPhaseGuardMiddleware)
         @cv.broadcast
       end
       worker&.join(timeout)
-      # Synchronously flush any residual counts if worker was never started or timed out.
       remaining = drain_counts
-      flush_counts(nil, remaining) unless remaining.empty?
+      flush_counts(nil, remaining, requeue_on_failure: false) unless remaining.empty?
+      nil
+    rescue StandardError
       nil
     end
 
@@ -62,7 +105,8 @@ unless defined?(RookPhaseGuardMiddleware)
 
     # Never transmit raw PATH_INFO or QUERY_STRING (may contain tokens or user IDs).
     # Supports Rails 7.1+ route_uri_pattern, Rails 5/6/7.0 path_parameters (controller#action),
-    # Sinatra sinatra.route, and Rack SCRIPT_NAME.
+    # Sinatra sinatra.route, and Rack SCRIPT_NAME. Unmatched requests map to _unmatched so
+    # 404 scanner noise never inflates the root route.
     def route_template(env)
       method = env['REQUEST_METHOD'].to_s.upcase
       prefix = method.empty? ? '' : "#{method} "
@@ -88,8 +132,9 @@ unless defined?(RookPhaseGuardMiddleware)
       end
 
       script = env['SCRIPT_NAME'].to_s
-      route = script.empty? ? '/' : script
-      "#{prefix}#{route}"
+      return "#{prefix}#{script}" unless script.empty?
+
+      "#{prefix}_unmatched"
     end
 
     def record_route(route)
@@ -98,14 +143,26 @@ unless defined?(RookPhaseGuardMiddleware)
       @mutex.synchronize do
         return if @stopped
 
-        if @route_counts.key?(route)
-          @route_counts[route] += 1
-        elsif @route_counts.size < @max_routes
-          @route_counts[route] = 1
-        else
-          @route_counts['_other'] += 1
-        end
+        merge_route_locked(route, 1)
         ensure_worker_locked!
+      end
+    end
+
+    def merge_route_locked(route, count)
+      if @route_counts.key?(route)
+        @route_counts[route] += count
+      elsif @route_counts.size < @max_routes
+        @route_counts[route] = count
+      else
+        @route_counts['_other'] += count
+      end
+    end
+
+    def requeue_counts(counts)
+      return if counts.nil? || counts.empty?
+
+      @mutex.synchronize do
+        counts.each { |route, cnt| merge_route_locked(route, cnt) }
       end
     end
 
@@ -138,15 +195,16 @@ unless defined?(RookPhaseGuardMiddleware)
         should_exit = false
 
         @mutex.synchronize do
-          until @stopped || monotonic_now >= next_flush
-            remaining = next_flush - monotonic_now
+          until @stopped || monotonic_now >= [next_flush, @backoff_until].max
+            target = [next_flush, @backoff_until].max
+            remaining = target - monotonic_now
             break if remaining <= 0
 
-            # ConditionVariable#wait(mutex, timeout) is portable across Ruby 2.7 - 3.4+.
+            # ConditionVariable#wait(mutex, timeout) is portable across Ruby 2.7 - 4.0+.
             @cv.wait(@mutex, remaining)
           end
 
-          if !@route_counts.empty?
+          if !@route_counts.empty? && (@stopped || monotonic_now >= @backoff_until)
             counts = @route_counts
             @route_counts = Hash.new(0)
           end
@@ -154,7 +212,7 @@ unless defined?(RookPhaseGuardMiddleware)
           should_exit = @stopped && @route_counts.empty?
         end
 
-        http = flush_counts(http, counts) if counts && !counts.empty?
+        http = flush_counts(http, counts, requeue_on_failure: !@stopped) if counts && !counts.empty?
         break if should_exit
       end
     ensure
@@ -165,7 +223,7 @@ unless defined?(RookPhaseGuardMiddleware)
       end
     end
 
-    def flush_counts(http, counts)
+    def flush_counts(http, counts, requeue_on_failure: true)
       total = counts.values.inject(0, :+)
       payload = {
         events: [
@@ -184,7 +242,11 @@ unless defined?(RookPhaseGuardMiddleware)
       }
 
       if @sender
-        @sender.call(payload)
+        resp = @sender.call(payload)
+        if resp.is_a?(Hash) && (resp[:status].to_i == 429 || resp[:status].to_i >= 500)
+          apply_backoff(resp[:retry_after])
+          requeue_counts(counts) if requeue_on_failure
+        end
         return http
       end
 
@@ -194,7 +256,12 @@ unless defined?(RookPhaseGuardMiddleware)
         'X-RookPhase-Guard-Key' => @api_key
       })
       req.body = JSON.generate(payload)
-      http.request(req)
+      res = http.request(req)
+      code = res.code.to_i
+      if code == 429 || code >= 500
+        apply_backoff(res['Retry-After'])
+        requeue_counts(counts) if requeue_on_failure
+      end
       http
     rescue StandardError
       begin
@@ -202,7 +269,17 @@ unless defined?(RookPhaseGuardMiddleware)
       rescue StandardError
         nil
       end
+      requeue_counts(counts) if requeue_on_failure
       nil # Fail-open: reconnect cleanly on next flush
+    end
+
+    def apply_backoff(raw_retry_after)
+      secs = raw_retry_after.to_f
+      secs = @flush_interval if secs <= 0
+      secs = [secs, MAX_BACKOFF_S].min
+      @mutex.synchronize do
+        @backoff_until = monotonic_now + secs
+      end
     end
 
     def open_http(existing)

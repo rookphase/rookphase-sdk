@@ -2,22 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -67,27 +71,21 @@ type deviceHeartbeatRequest struct {
 
 func runDaemonCommand(args []string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	once := fs.Bool("once", true, "Run a single workstation discovery and enrollment pass")
+	once := fs.Bool("once", true, "Run a single workstation discovery and enrollment pass (set --once=false for continuous polling)")
+	interval := fs.Duration("interval", 60*time.Second, "Heartbeat interval when --once=false (minimum 5s)")
 	homeFlag := fs.String("home", "", "Home directory to inspect (defaults to user home)")
 	apiURL := fs.String("api-url", envOrDefault("ROOKPHASE_API_URL", "https://app.rookphase.com"), "RookPhase API base URL")
 	workspace := fs.String("workspace", strings.TrimSpace(os.Getenv("ROOKPHASE_WORKSPACE")), "Workspace slug to enroll into")
-	token := fs.String("token", strings.TrimSpace(os.Getenv("ROOKPHASE_API_KEY")), "Workspace API key (rk_api_... with write scope)")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("ROOKPHASE_API_KEY")), "Workspace API key (rk_api_... with fleet or write scope)")
 	dryRun := fs.Bool("dry-run", false, "Print local Privacy-Pact inventory JSON without sending to RookPhase")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	_ = *once
 
 	homeOverride := strings.TrimSpace(*homeFlag)
 	if homeOverride == "" && fs.NArg() > 0 {
 		homeOverride = strings.TrimSpace(fs.Arg(0))
-	}
-
-	dev, items, err := scanLocalWorkstation(homeOverride)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "rookd scan error:", err)
-		return 1
 	}
 
 	wsSlug := strings.TrimSpace(*workspace)
@@ -95,6 +93,11 @@ func runDaemonCommand(args []string) int {
 	baseURL := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
 
 	if *dryRun || wsSlug == "" || apiKey == "" {
+		dev, items, err := scanLocalWorkstation(homeOverride)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rookd scan error:", err)
+			return 1
+		}
 		out, _ := json.MarshalIndent(map[string]any{
 			"enrolled":              false,
 			"privacy_pact_enforced": true,
@@ -104,7 +107,7 @@ func runDaemonCommand(args []string) int {
 		}, "", "  ")
 		fmt.Println(string(out))
 		if !*dryRun {
-			fmt.Fprintln(os.Stderr, "note: local-only scan (not enrolled). Pass --workspace <slug> and --token <rk_api_...> (or set ROOKPHASE_WORKSPACE and ROOKPHASE_API_KEY) to enroll into Policy & Fleet.")
+			fmt.Fprintln(os.Stderr, "note: local-only scan (not enrolled). Pass --workspace <slug> and --token <rk_api_...> (fleet scope) to enroll into Policy & Fleet.")
 		}
 		return 0
 	}
@@ -115,12 +118,24 @@ func runDaemonCommand(args []string) int {
 		return 1
 	}
 	pubHash := sha256.Sum256(pub)
-	dev.DevicePoPKeyThumbprint = "ed25519:" + hex.EncodeToString(pubHash[:])[:32]
-
+	thumbprint := "ed25519:" + hex.EncodeToString(pubHash[:])[:32]
 	endpointPath := "/api/v1/workspaces/" + url.PathEscape(wsSlug) + "/enterprise/endpoint/heartbeat"
 	fullURL := baseURL + endpointPath
 
-	if err := postDaemonHeartbeat(fullURL, endpointPath, apiKey, pub, priv, dev, items); err != nil {
+	runPass := func() (developerDevice, []inventoryItem, error) {
+		dev, items, err := scanLocalWorkstation(homeOverride)
+		if err != nil {
+			return dev, nil, fmt.Errorf("rookd scan error: %w", err)
+		}
+		dev.DevicePoPKeyThumbprint = thumbprint
+		if err := postDaemonHeartbeat(fullURL, endpointPath, apiKey, pub, priv, dev, items); err != nil {
+			return dev, items, err
+		}
+		return dev, items, nil
+	}
+
+	dev, items, err := runPass()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "rookphase daemon enroll failed:", err)
 		return 1
 	}
@@ -135,7 +150,30 @@ func runDaemonCommand(args []string) int {
 		"inventory":             items,
 	}, "", "  ")
 	fmt.Println(string(out))
-	return 0
+
+	if *once {
+		return 0
+	}
+
+	pollEvery := *interval
+	if pollEvery < 5*time.Second {
+		pollEvery = 5 * time.Second
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ticker := time.NewTicker(pollEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ticker.C:
+			if _, _, err := runPass(); err != nil {
+				fmt.Fprintln(os.Stderr, "rookphase daemon heartbeat warning:", err)
+			}
+		}
+	}
 }
 
 func scanLocalWorkstation(homeDir string) (developerDevice, []inventoryItem, error) {
@@ -301,10 +339,14 @@ func postDaemonHeartbeat(
 	}
 
 	nonceBytes := make([]byte, 12)
-	_, _ = rand.Read(nonceBytes)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return fmt.Errorf("generate dpop nonce: %w", err)
+	}
 	nonce := hex.EncodeToString(nonceBytes)
 	ts := time.Now().UTC().Format(time.RFC3339)
-	msg := strings.Join([]string{http.MethodPost, endpointPath, nonce, ts}, "|")
+	bodySum := sha256.Sum256(body)
+	bodySHA256Hex := hex.EncodeToString(bodySum[:])
+	msg := strings.Join([]string{http.MethodPost, endpointPath, nonce, ts, bodySHA256Hex}, "|")
 	sig := ed25519.Sign(priv, []byte(msg))
 
 	req, err := http.NewRequest(http.MethodPost, fullURL, bytes.NewReader(body))
@@ -334,29 +376,37 @@ func postDaemonHeartbeat(
 
 func loadOrCreateDeviceDPoPKey(homeDir string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	if strings.TrimSpace(homeDir) == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			homeDir = h
+		h, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(h) == "" {
+			return nil, nil, fmt.Errorf("unable to resolve home directory for persistent device_dpop.key: %w", err)
 		}
+		homeDir = h
 	}
-	if homeDir != "" {
-		keyPath := filepath.Join(homeDir, ".rookphase", "device_dpop.key")
-		if raw, err := os.ReadFile(keyPath); err == nil {
-			if seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw))); err == nil && len(seed) == ed25519.SeedSize {
-				priv := ed25519.NewKeyFromSeed(seed)
-				return priv.Public().(ed25519.PublicKey), priv, nil
-			}
+	keyPath := filepath.Join(homeDir, ".rookphase", "device_dpop.key")
+	raw, err := os.ReadFile(keyPath)
+	if err == nil {
+		seed, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+		if decErr != nil || len(seed) != ed25519.SeedSize {
+			return nil, nil, fmt.Errorf("corrupt device DPoP key at %s; remove or restore it before re-enrolling", keyPath)
 		}
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, nil, err
-		}
-		if mkErr := os.MkdirAll(filepath.Dir(keyPath), 0o700); mkErr == nil {
-			_ = os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600)
-		}
-		return pub, priv, nil
+		priv := ed25519.NewKeyFromSeed(seed)
+		return priv.Public().(ed25519.PublicKey), priv, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("read device DPoP key %s: %w", keyPath, err)
+	}
+
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	return pub, priv, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return nil, nil, fmt.Errorf("create %s: %w", filepath.Dir(keyPath), err)
+	}
+	if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		return nil, nil, fmt.Errorf("persist device DPoP key %s: %w", keyPath, err)
+	}
+	return pub, priv, nil
 }
 
 func normalizeOSFamily(goos string) string {

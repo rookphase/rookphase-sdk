@@ -11,8 +11,10 @@ export interface GuardConfig {
     mode?: GuardMode;
     /** Fail-open invariant: errors inside Guard never break app traffic. */
     failMode?: 'fail_open';
-    /** Telemetry batch flush cadence in ms (default 5000, 0 disables background timer). */
+    /** Telemetry batch flush cadence in ms (default 15000, 0 disables background timer). */
     flushIntervalMs?: number;
+    /** Automatic liveness heartbeat cadence in ms (default 60000, 0 disables auto-heartbeat). */
+    heartbeatIntervalMs?: number;
     /** Maximum queued events before dropping oldest (default 500). */
     maxQueueSize?: number;
     /** Compress outgoing batches with gzip when running on Node.js (default true). */
@@ -27,9 +29,14 @@ export interface GuardConfig {
 export interface GuardTelemetryEvent {
     finding_id?: string;
     service: string;
+    sdk_runtime?: string;
+    mode?: 'rasp' | 'telemetry';
+    blocked?: boolean;
     package_purl?: string;
     symbol_or_route: string;
     category: GuardCategory;
+    routes?: Record<string, number>;
+    total_requests?: number;
     symbol_executions: number;
     sink_taint_hits: number;
     guard_connected: boolean;
@@ -70,6 +77,7 @@ export declare class RookPhaseGuard {
     private readonly onError?;
     private readonly queue;
     private timer;
+    private heartbeatTimer;
     private closed;
     constructor(config: GuardConfig);
     private enqueue;
@@ -90,7 +98,7 @@ export declare class RookPhaseGuard {
     }, next: (err?: unknown) => void) => void;
     /** Web Fetch API wrapper for Cloudflare Workers / Node / Deno / Bun handlers (fail-open). */
     wrapFetch(handler: (request: Request) => Promise<Response> | Response): (request: Request) => Promise<Response>;
-    /** Queues and immediately flushes a heartbeat event confirming SDK connectivity. */
+    /** Queues and immediately flushes a liveness heartbeat confirming SDK connectivity. */
     sendHeartbeat(route?: string): Promise<FlushResult>;
     pendingCount(): number;
     /** Flushes queued telemetry batches to the RookPhase ingest endpoint (fail-open). */

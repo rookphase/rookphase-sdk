@@ -107,7 +107,8 @@ func TestDaemonEnrollmentVerifiesEd25519DPoPAndPrivacyPact(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		msg := strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("X-RookPhase-DPoP-Nonce"), r.Header.Get("X-RookPhase-DPoP-Timestamp")}, "|")
+		bodySum := sha256.Sum256(raw)
+		msg := strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("X-RookPhase-DPoP-Nonce"), r.Header.Get("X-RookPhase-DPoP-Timestamp"), hex.EncodeToString(bodySum[:])}, "|")
 		if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(msg), sigBytes) {
 			t.Errorf("DPoP Ed25519 signature did not verify")
 			w.WriteHeader(http.StatusUnauthorized)

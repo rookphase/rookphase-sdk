@@ -3,14 +3,18 @@ package guardgo
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestGoGuardMiddlewareSSRFAndEd25519Bundle(t *testing.T) {
 	g := New(Config{Service: "payments-go", Mode: "block"})
+	defer g.Close()
 	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 
 	wBad := httptest.NewRecorder()
@@ -42,5 +46,58 @@ func TestGoGuardMiddlewareSSRFAndEd25519Bundle(t *testing.T) {
 	sig := ed25519.Sign(priv, msg)
 	if !VerifyPolicyBundleSignature(pub, msg, sig) {
 		t.Fatalf("expected valid Ed25519 policy bundle verification")
+	}
+}
+
+func TestGoGuardStartupHeartbeatAndBlockTelemetry(t *testing.T) {
+	var mu sync.Mutex
+	var received []telemetryEvent
+	var lastKey string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Events []telemetryEvent `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			mu.Lock()
+			lastKey = r.Header.Get("X-RookPhase-Guard-Key")
+			received = append(received, body.Events...)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":1}`))
+	}))
+	defer srv.Close()
+
+	g := New(Config{
+		Service:           "payments-go",
+		Key:               "rk_guard_go_test",
+		Endpoint:          srv.URL,
+		Mode:              "block",
+		FlushInterval:     50 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Second,
+	})
+	g.InspectInput("1 UNION SELECT password FROM users")
+	g.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if lastKey != "rk_guard_go_test" {
+		t.Fatalf("expected X-RookPhase-Guard-Key header, got %q", lastKey)
+	}
+	var gotHB, gotSQLi bool
+	for _, ev := range received {
+		if ev.Category == "heartbeat" && ev.SDKRuntime == "guard-go" && ev.Mode == "rasp" && ev.EvalLatencyUS == 0 {
+			gotHB = true
+		}
+		if ev.Category == "sqli" && ev.Blocked != nil && *ev.Blocked && ev.EvalLatencyUS >= 1 {
+			gotSQLi = true
+		}
+	}
+	if !gotHB {
+		t.Fatalf("expected startup guard-go rasp heartbeat, got %+v", received)
+	}
+	if !gotSQLi {
+		t.Fatalf("expected blocked sqli event with latency, got %+v", received)
 	}
 }

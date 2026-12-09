@@ -3,16 +3,22 @@
 package guardgo
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
+
+const DefaultEndpoint = "https://app.rookphase.com/api/v1/guard/ingest"
 
 var (
 	sqliRe      = regexp.MustCompile(`(?i)(\bunion\s+select\b|\bor\s+1\s*=\s*1\b|;\s*drop\s+table\b)`)
@@ -23,44 +29,229 @@ var (
 )
 
 type Config struct {
-	Service string
-	Mode    string // "block" | "monitor"
+	Service           string
+	Key               string        // Write-only rk_guard_* key (defaults to ROOKPHASE_GUARD_KEY env var)
+	Endpoint          string        // Defaults to https://app.rookphase.com/api/v1/guard/ingest
+	Mode              string        // "block" | "monitor"
+	FlushInterval     time.Duration // Defaults to 15s
+	HeartbeatInterval time.Duration // Defaults to 60s
+	HTTPClient        *http.Client  // Optional custom HTTP client (tests)
 }
 
 type Decision struct {
-	Allowed      bool
-	Category     string
-	RedactedText string
+	Allowed       bool
+	Category      string
+	RedactedText  string
+	EvalLatencyUS int64
+}
+
+type telemetryEvent struct {
+	Service          string `json:"service"`
+	SDKRuntime       string `json:"sdk_runtime"`
+	Mode             string `json:"mode"`
+	Category         string `json:"category"`
+	SymbolOrRoute    string `json:"symbol_or_route"`
+	SinkTaintHits    uint64 `json:"sink_taint_hits"`
+	SymbolExecutions uint64 `json:"symbol_executions"`
+	TotalRequests    uint64 `json:"total_requests,omitempty"`
+	Blocked          *bool  `json:"blocked,omitempty"`
+	EvalLatencyUS    int    `json:"eval_latency_us"`
+	RedactedSnippet  string `json:"redacted_snippet,omitempty"`
 }
 
 type Guard struct {
 	Config Config
+
+	mu         sync.Mutex
+	queue      []telemetryEvent
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	closeOnce  sync.Once
+	httpClient *http.Client
 }
 
 func New(cfg Config) *Guard {
-	if cfg.Mode == "" {
+	if strings.TrimSpace(cfg.Service) == "" {
+		cfg.Service = "go-service"
+	}
+	if strings.TrimSpace(cfg.Mode) == "" {
 		cfg.Mode = "block"
 	}
-	return &Guard{Config: cfg}
+	if strings.TrimSpace(cfg.Key) == "" {
+		cfg.Key = strings.TrimSpace(os.Getenv("ROOKPHASE_GUARD_KEY"))
+	}
+	if strings.TrimSpace(cfg.Endpoint) == "" {
+		cfg.Endpoint = DefaultEndpoint
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = 15 * time.Second
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 60 * time.Second
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second}
+	}
+	g := &Guard{
+		Config:     cfg,
+		httpClient: client,
+	}
+	if cfg.Key != "" {
+		g.stopCh = make(chan struct{})
+		g.doneCh = make(chan struct{})
+		go g.runReporter()
+	}
+	return g
+}
+
+// Close stops the background reporter goroutine and flushes pending RASP telemetry.
+func (g *Guard) Close() {
+	g.closeOnce.Do(func() {
+		if g.stopCh != nil {
+			close(g.stopCh)
+			<-g.doneCh
+		}
+	})
+}
+
+func (g *Guard) runReporter() {
+	defer close(g.doneCh)
+	// Immediate startup liveness ping so Connected services updates immediately.
+	g.sendBatch([]telemetryEvent{g.heartbeatEvent("startup")})
+
+	flushTicker := time.NewTicker(g.Config.FlushInterval)
+	hbTicker := time.NewTicker(g.Config.HeartbeatInterval)
+	defer flushTicker.Stop()
+	defer hbTicker.Stop()
+
+	for {
+		select {
+		case <-flushTicker.C:
+			g.Flush()
+		case <-hbTicker.C:
+			g.sendBatch([]telemetryEvent{g.heartbeatEvent("heartbeat")})
+		case <-g.stopCh:
+			g.Flush()
+			return
+		}
+	}
+}
+
+func (g *Guard) heartbeatEvent(route string) telemetryEvent {
+	return telemetryEvent{
+		Service:          strings.TrimSpace(g.Config.Service),
+		SDKRuntime:       "guard-go",
+		Mode:             "rasp",
+		Category:         "heartbeat",
+		SymbolOrRoute:    route,
+		SymbolExecutions: 1,
+		TotalRequests:    1,
+		EvalLatencyUS:    0,
+	}
+}
+
+// Flush synchronously sends up to 100 queued RASP telemetry events (fail-open).
+func (g *Guard) Flush() {
+	if g.Config.Key == "" {
+		return
+	}
+	g.mu.Lock()
+	if len(g.queue) == 0 {
+		g.mu.Unlock()
+		return
+	}
+	n := len(g.queue)
+	if n > 100 {
+		n = 100
+	}
+	batch := make([]telemetryEvent, n)
+	copy(batch, g.queue[:n])
+	g.queue = g.queue[n:]
+	g.mu.Unlock()
+
+	g.sendBatch(batch)
+}
+
+func (g *Guard) sendBatch(events []telemetryEvent) {
+	if g.Config.Key == "" || len(events) == 0 {
+		return
+	}
+	raw, err := json.Marshal(map[string]any{"events": events})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, g.Config.Endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-RookPhase-Guard-Key", g.Config.Key)
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return // Strictly fail-open
+	}
+	_ = resp.Body.Close()
+}
+
+func (g *Guard) enqueueEvent(category, route string, blocked bool, latencyUs int64, snippet string) {
+	if g.Config.Key == "" {
+		return
+	}
+	if latencyUs < 1 {
+		latencyUs = 1
+	}
+	b := blocked
+	ev := telemetryEvent{
+		Service:          strings.TrimSpace(g.Config.Service),
+		SDKRuntime:       "guard-go",
+		Mode:             "rasp",
+		Category:         category,
+		SymbolOrRoute:    route,
+		SinkTaintHits:    1,
+		SymbolExecutions: 1,
+		Blocked:          &b,
+		EvalLatencyUS:    int(latencyUs),
+		RedactedSnippet:  snippet,
+	}
+	g.mu.Lock()
+	if len(g.queue) < 500 {
+		g.queue = append(g.queue, ev)
+	}
+	g.mu.Unlock()
 }
 
 func (g *Guard) InspectInput(input string) Decision {
+	return g.inspectInputWithRoute(input, "http.input")
+}
+
+func (g *Guard) inspectInputWithRoute(input, route string) Decision {
+	start := time.Now()
+	blocking := strings.EqualFold(g.Config.Mode, "block")
 	if sqliRe.MatchString(input) {
-		return Decision{Allowed: g.Config.Mode != "block", Category: "sqli"}
+		lat := max(int64(1), time.Since(start).Microseconds())
+		g.enqueueEvent("sqli", route, blocking, lat, "SQL injection pattern matched")
+		return Decision{Allowed: !blocking, Category: "sqli", EvalLatencyUS: lat}
 	}
 	if pathRe.MatchString(input) {
-		return Decision{Allowed: g.Config.Mode != "block", Category: "path_traversal"}
+		lat := max(int64(1), time.Since(start).Microseconds())
+		g.enqueueEvent("path_traversal", route, blocking, lat, "Path traversal pattern matched")
+		return Decision{Allowed: !blocking, Category: "path_traversal", EvalLatencyUS: lat}
 	}
-	return Decision{Allowed: true}
+	return Decision{Allowed: true, EvalLatencyUS: time.Since(start).Microseconds()}
 }
 
 func (g *Guard) InspectPrompt(prompt string) Decision {
+	start := time.Now()
+	blocking := strings.EqualFold(g.Config.Mode, "block")
 	redacted := awsKeyRe.ReplaceAllString(prompt, "[REDACTED:AWS_KEY]")
 	redacted = stripeKeyRe.ReplaceAllString(redacted, "[REDACTED:STRIPE_KEY]")
 	if promptInjRe.MatchString(prompt) {
-		return Decision{Allowed: g.Config.Mode != "block", Category: "prompt_injection", RedactedText: redacted}
+		lat := max(int64(1), time.Since(start).Microseconds())
+		g.enqueueEvent("ai_injection", "ai/prompt", blocking, lat, "Prompt injection pattern matched")
+		return Decision{Allowed: !blocking, Category: "prompt_injection", RedactedText: redacted, EvalLatencyUS: lat}
 	}
-	return Decision{Allowed: true, RedactedText: redacted}
+	return Decision{Allowed: true, RedactedText: redacted, EvalLatencyUS: time.Since(start).Microseconds()}
 }
 
 // SafeDialControl plugs directly into net.Dialer.Control for zero-TOCTOU socket-level SSRF blocking.
@@ -91,7 +282,8 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		if err != nil {
 			decodedURI = rawURI
 		}
-		dec := g.InspectInput(rawURI + " " + decodedURI)
+		route := r.Method + " " + r.URL.Path
+		dec := g.inspectInputWithRoute(rawURI+" "+decodedURI, route)
 		if !dec.Allowed {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)

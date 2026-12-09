@@ -95,10 +95,48 @@ test('flushes gzip-compressed telemetry batches with X-RookPhase-Guard-Key heade
     assert.equal(receivedEvents.length, 1)
     assert.equal(receivedEvents[0].service, 'narmypayroll')
     assert.equal(receivedEvents[0].category, 'heartbeat')
+    assert.equal(receivedEvents[0].sdk_runtime, 'guard-node')
+    assert.equal(receivedEvents[0].mode, 'rasp')
+    assert.equal(receivedEvents[0].eval_latency_us, 0)
   } finally {
     await shutdownGuard()
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('initGuard emits startup rasp heartbeat and monitor mode sends blocked=false', async () => {
+  const received = []
+  const guard = initGuard({
+    service: 'checkout-node',
+    key: 'rk_guard_live_test',
+    mode: 'monitor',
+    gzip: false,
+    flushIntervalMs: 5000,
+    heartbeatIntervalMs: 60000,
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'))
+      received.push(...(parsed.events ?? []))
+      return new Response(JSON.stringify({ accepted: parsed.events?.length ?? 0 }), { status: 202 })
+    },
+  })
+
+  await new Promise((r) => setTimeout(r, 25))
+  const hb = received.find((e) => e.category === 'heartbeat')
+  assert.ok(hb, 'Expected automatic startup heartbeat on initGuard')
+  assert.equal(hb.sdk_runtime, 'guard-node')
+  assert.equal(hb.mode, 'rasp')
+  assert.equal(hb.eval_latency_us, 0)
+
+  const dec = guard.evaluateSql("SELECT * FROM users WHERE id='1' OR '1'='1'", 'GET /users')
+  assert.equal(dec.allowed, true)
+  assert.equal(dec.action, 'monitor')
+  await guard.flush()
+
+  const ev = received.find((e) => e.category === 'sqli')
+  assert.ok(ev, 'Expected monitored SQLi event to flush')
+  assert.equal(ev.blocked, false)
+  assert.ok(ev.eval_latency_us >= 1)
+  await shutdownGuard()
 })
 
 test('remains fail-open when control plane is unreachable', async () => {

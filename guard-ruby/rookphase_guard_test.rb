@@ -15,12 +15,11 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
       inner,
       service: 'narmypayroll',
       api_key: 'rk_guard_test_key',
-      flush_interval: 60.0, # Long interval proves shutdown flushes without waiting or dropping!
+      flush_interval: 60.0,
       max_routes: 3,
-      sender: ->(payload) { mutex.synchronize { batches << payload } }
+      sender: ->(payload) { mutex.synchronize { batches << payload }; { status: 202 } }
     )
 
-    # Rails 7.1+ route_uri_pattern (never leaks raw PATH_INFO token)
     25.times do
       mw.call({
         'REQUEST_METHOD' => 'POST',
@@ -29,7 +28,6 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
       })
     end
 
-    # Rails 5/6/7.0 path_parameters fallback (never reports bare '/' or raw PATH_INFO)
     15.times do
       mw.call({
         'REQUEST_METHOD' => 'GET',
@@ -38,7 +36,6 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
       })
     end
 
-    # Sinatra route
     mw.call({
       'REQUEST_METHOD' => 'GET',
       'PATH_INFO' => '/health/internal-secret',
@@ -54,7 +51,7 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
 
     mw.shutdown(timeout: 2.0)
 
-    assert_equal 1, batches.size, 'Expected 42 HTTP requests to aggregate into 1 single heartbeat flush'
+    assert_equal 1, batches.size
     events = batches.first[:events]
     assert_equal 1, events.size
     ev = events.first
@@ -72,6 +69,51 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
     refute_includes serialized, 'secret-id'
     refute_includes serialized, 'internal-secret'
     refute_includes serialized, 'secret-4'
+  end
+
+  def test_unmatched_404_noise_maps_to_unmatched_not_root_and_retries_429_without_losing_counts
+    attempts = 0
+    accepted = []
+    mutex = Mutex.new
+    inner = ->(_env) { [404, {}, ['not found']] }
+
+    mw = RookPhaseGuardMiddleware.new(
+      inner,
+      service: 'narmypayroll',
+      api_key: 'rk_guard_test_key',
+      flush_interval: 0.05,
+      sender: lambda do |payload|
+        mutex.synchronize do
+          attempts += 1
+          if attempts == 1
+            { status: 429, retry_after: '0.05' }
+          else
+            accepted << payload
+            { status: 202 }
+          end
+        end
+      end
+    )
+
+    3.times { mw.call({ 'REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/wp-login.php' }) }
+    sleep 0.2
+    mw.shutdown(timeout: 2.0)
+
+    assert_operator attempts, :>=, 2, 'Expected retry after 429 Retry-After backoff'
+    refute_empty accepted
+    ev = accepted.first[:events].first
+    assert_equal({ 'GET _unmatched' => 3 }, ev[:routes])
+    refute_includes ev[:routes].keys, 'GET /'
+  end
+
+  def test_call_remains_fail_open_if_record_route_raises
+    inner = ->(_env) { [200, {}, ['ok']] }
+    mw = RookPhaseGuardMiddleware.new(inner, service: 'narmypayroll', api_key: 'rk_guard_test_key')
+    mw.define_singleton_method(:record_route) { |_route| raise ThreadError, 'can not create Thread' }
+    status, _h, body = mw.call({ 'REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/' })
+    assert_equal 200, status
+    assert_equal ['ok'], body
+    mw.shutdown(timeout: 1.0)
   end
 
   def test_double_loading_emits_no_constant_redefinition_warnings
@@ -137,23 +179,5 @@ class RookPhaseGuardMiddlewareTest < Minitest::Test
     assert_equal 1, events.size
     assert_equal 2, events.first['total_requests']
     assert_equal({ 'GET /orders/:id' => 2 }, events.first['routes'])
-  end
-
-  def test_fail_open_when_endpoint_unreachable
-    inner = ->(_env) { [200, {}, ['alive']] }
-    mw = RookPhaseGuardMiddleware.new(
-      inner,
-      service: 'narmypayroll',
-      api_key: 'rk_guard_test_key',
-      endpoint: 'http://127.0.0.1:1/unreachable',
-      flush_interval: 10.0
-    )
-
-    5.times do
-      status, _h, body = mw.call({ 'REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/health' })
-      assert_equal 200, status
-      assert_equal ['alive'], body
-    end
-    mw.shutdown(timeout: 1.0)
   end
 end

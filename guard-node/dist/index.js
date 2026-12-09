@@ -100,6 +100,7 @@ export class RookPhaseGuard {
     onError;
     queue = [];
     timer = null;
+    heartbeatTimer = null;
     closed = false;
     constructor(config) {
         this.service = (config.service || 'unknown-service').trim();
@@ -111,7 +112,7 @@ export class RookPhaseGuard {
         this.timeoutMs = Math.max(250, config.timeoutMs ?? 3000);
         this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
         this.onError = config.onError;
-        const interval = config.flushIntervalMs ?? 5000;
+        const interval = config.flushIntervalMs ?? 15000;
         if (interval > 0 && typeof setInterval === 'function') {
             this.timer = setInterval(() => {
                 void this.flush();
@@ -119,6 +120,20 @@ export class RookPhaseGuard {
             const unrefable = this.timer;
             if (typeof unrefable?.unref === 'function') {
                 unrefable.unref();
+            }
+        }
+        const hbInterval = config.heartbeatIntervalMs ?? (interval > 0 ? 60000 : 0);
+        if (this.key && hbInterval > 0) {
+            // Send an immediate startup liveness ping so Connected services updates right away.
+            void this.sendHeartbeat('startup');
+            if (typeof setInterval === 'function') {
+                this.heartbeatTimer = setInterval(() => {
+                    void this.sendHeartbeat('heartbeat');
+                }, hbInterval);
+                const unrefable = this.heartbeatTimer;
+                if (typeof unrefable?.unref === 'function') {
+                    unrefable.unref();
+                }
             }
         }
     }
@@ -145,9 +160,13 @@ export class RookPhaseGuard {
                     evalLatencyUs: latency,
                 };
             }
+            const blocking = this.mode === 'block';
             const { redacted } = redactPii(input.slice(0, 160));
             this.enqueue({
                 service: this.service,
+                sdk_runtime: 'guard-node',
+                mode: 'rasp',
+                blocked: blocking,
                 symbol_or_route: routeOrSink,
                 category: 'sqli',
                 symbol_executions: 1,
@@ -156,7 +175,6 @@ export class RookPhaseGuard {
                 eval_latency_us: latency,
                 redacted_snippet: redacted,
             });
-            const blocking = this.mode === 'block';
             return {
                 allowed: !blocking,
                 action: blocking ? 'block' : 'monitor',
@@ -212,8 +230,12 @@ export class RookPhaseGuard {
                     evalLatencyUs: latency,
                 };
             }
+            const blocking = this.mode === 'block';
             this.enqueue({
                 service: this.service,
+                sdk_runtime: 'guard-node',
+                mode: 'rasp',
+                blocked: blocking,
                 symbol_or_route: routeOrSink,
                 category: 'ssrf',
                 symbol_executions: 1,
@@ -222,7 +244,6 @@ export class RookPhaseGuard {
                 eval_latency_us: latency,
                 redacted_snippet: `blocked outbound target ${parsed.protocol}//${host}`,
             });
-            const blocking = this.mode === 'block';
             return {
                 allowed: !blocking,
                 action: blocking ? 'block' : 'monitor',
@@ -259,8 +280,12 @@ export class RookPhaseGuard {
                     evalLatencyUs: latency,
                 };
             }
+            const blocking = this.mode === 'block';
             this.enqueue({
                 service: this.service,
+                sdk_runtime: 'guard-node',
+                mode: 'rasp',
+                blocked: blocking,
                 symbol_or_route: routeOrSink,
                 category: 'path_traversal',
                 symbol_executions: 1,
@@ -269,7 +294,6 @@ export class RookPhaseGuard {
                 eval_latency_us: latency,
                 redacted_snippet: inputPath.slice(0, 120),
             });
-            const blocking = this.mode === 'block';
             return {
                 allowed: !blocking,
                 action: blocking ? 'block' : 'monitor',
@@ -300,8 +324,12 @@ export class RookPhaseGuard {
             const { redacted, matchedLabels } = redactPii(normalized);
             const latency = Math.max(1, nowMicros() - start);
             if (injectionHit) {
+                const blocking = this.mode === 'block';
                 this.enqueue({
                     service: this.service,
+                    sdk_runtime: 'guard-node',
+                    mode: 'rasp',
+                    blocked: blocking,
                     symbol_or_route: routeOrSink,
                     category: 'ai_injection',
                     symbol_executions: 1,
@@ -310,7 +338,6 @@ export class RookPhaseGuard {
                     eval_latency_us: latency,
                     redacted_snippet: redacted.slice(0, 160),
                 });
-                const blocking = this.mode === 'block';
                 return {
                     allowed: !blocking,
                     action: blocking ? 'block' : 'monitor',
@@ -324,6 +351,9 @@ export class RookPhaseGuard {
             if (matchedLabels.length > 0) {
                 this.enqueue({
                     service: this.service,
+                    sdk_runtime: 'guard-node',
+                    mode: 'rasp',
+                    blocked: false,
                     symbol_or_route: routeOrSink,
                     category: 'ai_pii',
                     symbol_executions: 1,
@@ -420,18 +450,19 @@ export class RookPhaseGuard {
             return handler(request);
         };
     }
-    /** Queues and immediately flushes a heartbeat event confirming SDK connectivity. */
-    async sendHeartbeat(route = 'GET /healthz') {
+    /** Queues and immediately flushes a liveness heartbeat confirming SDK connectivity. */
+    async sendHeartbeat(route = 'startup') {
         this.enqueue({
-            finding_id: 'heartbeat',
             service: this.service,
+            sdk_runtime: 'guard-node',
+            mode: 'rasp',
             symbol_or_route: route,
             category: 'heartbeat',
+            total_requests: 1,
             symbol_executions: 1,
             sink_taint_hits: 0,
             guard_connected: true,
-            eval_latency_us: 120,
-            redacted_snippet: '@rookphase/guard heartbeat',
+            eval_latency_us: 0,
         });
         return this.flush();
     }
@@ -446,7 +477,7 @@ export class RookPhaseGuard {
         if (!this.key || !this.fetchImpl) {
             return { sent: 0, accepted: 0, ok: false };
         }
-        const batch = this.queue.splice(0, this.queue.length);
+        const batch = this.queue.splice(0, Math.min(this.queue.length, 100));
         const jsonPayload = JSON.stringify({ events: batch });
         const headers = {
             'Content-Type': 'application/json',
@@ -496,6 +527,10 @@ export class RookPhaseGuard {
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = null;
+        }
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
         }
         await this.flush();
     }
