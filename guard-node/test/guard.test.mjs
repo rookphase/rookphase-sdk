@@ -157,8 +157,52 @@ test('remains fail-open when control plane is unreachable', async () => {
   const blockedRes = await handler(new Request("https://example.com/payrolls?sort=' OR '1'='1"))
   assert.equal(blockedRes.status, 403)
 
+  const malformedFetch = await handler(new Request('https://example.com/s?q=1%20union%20select%201%'))
+  assert.equal(malformedFetch.status, 403)
+
   const flushRes = await guard.flush()
   assert.equal(flushRes.ok, false)
   assert.ok(errors.length >= 1)
+  await shutdownGuard()
+})
+
+test('blocks malformed-% URL bypass in middleware and strips query strings from route', async () => {
+  const mwEvents = []
+  const mwGuard = initGuard({
+    service: 'express-api',
+    key: 'rk_guard_mw_test',
+    gzip: false,
+    flushIntervalMs: 0,
+    heartbeatIntervalMs: 60000,
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'))
+      mwEvents.push(...(parsed.events ?? []))
+      return new Response(JSON.stringify({ accepted: parsed.events?.length ?? 0 }), { status: 202 })
+    },
+  })
+  let nextCalled = false
+  let status = 200
+  mwGuard.middleware()(
+    { method: 'GET', originalUrl: '/s?token=secret123&q=1%20union%20select%201%' },
+    {
+      set statusCode(v) {
+        status = v
+      },
+      get statusCode() {
+        return status
+      },
+      end() {},
+    },
+    () => {
+      nextCalled = true
+    },
+  )
+  assert.equal(status, 403)
+  assert.equal(nextCalled, false)
+  await mwGuard.flush()
+  const sqliEv = mwEvents.find((e) => e.category === 'sqli')
+  assert.ok(sqliEv, 'expected blocked SQLi event from malformed-% middleware request')
+  assert.equal(sqliEv.symbol_or_route, 'GET /s')
+  assert.equal(sqliEv.blocked, true)
   await shutdownGuard()
 })

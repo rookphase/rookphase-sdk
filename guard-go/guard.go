@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -145,8 +144,8 @@ func (g *Guard) heartbeatEvent(route string) telemetryEvent {
 		Mode:             "rasp",
 		Category:         "heartbeat",
 		SymbolOrRoute:    route,
-		SymbolExecutions: 1,
-		TotalRequests:    1,
+		SymbolExecutions: 0,
+		TotalRequests:    0,
 		EvalLatencyUS:    0,
 	}
 }
@@ -275,13 +274,61 @@ func VerifyPolicyBundleSignature(pub ed25519.PublicKey, payload, sig []byte) boo
 	return ed25519.Verify(pub, payload, sig)
 }
 
+func fromHexByte(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// lenientPercentDecode decodes `+` and valid `%XX` sequences without failing on stray `%`
+// characters (up to 2 passes for double-encoded payloads) so malformed `%` cannot bypass inspection.
+func lenientPercentDecode(raw string) string {
+	cur := raw
+	for pass := 0; pass < 2; pass++ {
+		var b strings.Builder
+		b.Grow(len(cur))
+		changed := false
+		for i := 0; i < len(cur); i++ {
+			switch cur[i] {
+			case '+':
+				b.WriteByte(' ')
+				changed = true
+			case '%':
+				if i+2 < len(cur) {
+					hi, ok1 := fromHexByte(cur[i+1])
+					lo, ok2 := fromHexByte(cur[i+2])
+					if ok1 && ok2 {
+						b.WriteByte((hi << 4) | lo)
+						i += 2
+						changed = true
+						continue
+					}
+				}
+				b.WriteByte('%')
+			default:
+				b.WriteByte(cur[i])
+			}
+		}
+		next := b.String()
+		if !changed || next == cur {
+			return next
+		}
+		cur = next
+	}
+	return cur
+}
+
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawURI := r.URL.RequestURI()
-		decodedURI, err := url.QueryUnescape(rawURI)
-		if err != nil {
-			decodedURI = rawURI
-		}
+		decodedURI := lenientPercentDecode(rawURI)
 		route := r.Method + " " + r.URL.Path
 		dec := g.inspectInputWithRoute(rawURI+" "+decodedURI, route)
 		if !dec.Allowed {

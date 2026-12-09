@@ -100,4 +100,16 @@ func TestGoGuardStartupHeartbeatAndBlockTelemetry(t *testing.T) {
 	if !gotSQLi {
 		t.Fatalf("expected blocked sqli event with latency, got %+v", received)
 	}
+
+	// Malformed trailing '%' MUST NOT bypass Go middleware decoding (P2-B4).
+	mw := New(Config{Service: "payments-go", Mode: "block"})
+	handler := mw.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/s?q=1%20union%20select%201%", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("malformed trailing %% MUST still return 403, got %d", rec.Code)
+	}
 }

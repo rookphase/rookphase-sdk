@@ -395,20 +395,43 @@ export class RookPhaseGuard {
             };
         }
     }
+    /** Lenient percent-decoder that never throws on stray `%` characters and handles double-encoding. */
+    static safePercentDecode(raw) {
+        let cur = raw.replace(/\+/g, ' ');
+        for (let pass = 0; pass < 2; pass++) {
+            const next = cur.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+                try {
+                    return decodeURIComponent(seq);
+                }
+                catch {
+                    return seq.replace(/%[0-9a-fA-F]{2}/g, (m) => {
+                        const code = Number.parseInt(m.slice(1), 16);
+                        return Number.isNaN(code) ? m : String.fromCharCode(code);
+                    });
+                }
+            });
+            if (next === cur)
+                break;
+            cur = next;
+        }
+        return cur;
+    }
     /** Node / Express / Connect middleware with strict fail-open guarantees. */
     middleware() {
         return (req, res, next) => {
             try {
-                const route = `${req.method ?? 'GET'} ${req.originalUrl ?? req.url ?? '/'}`;
-                const rawUrl = decodeURIComponent(req.originalUrl ?? req.url ?? '');
-                const sqli = this.evaluateSql(rawUrl, route);
+                const rawTarget = req.originalUrl ?? req.url ?? '/';
+                const pathOnly = rawTarget.split('?')[0] || '/';
+                const route = `${req.method ?? 'GET'} ${pathOnly}`;
+                const inspected = `${rawTarget} ${RookPhaseGuard.safePercentDecode(rawTarget)}`;
+                const sqli = this.evaluateSql(inspected, route);
                 if (!sqli.allowed) {
                     res.statusCode = 403;
                     res.setHeader?.('Content-Type', 'application/json');
                     res.end(JSON.stringify({ error: 'blocked_by_rookphase_guard', ruleId: sqli.ruleId }));
                     return;
                 }
-                const trav = this.evaluatePathTraversal(rawUrl, route);
+                const trav = this.evaluatePathTraversal(inspected, route);
                 if (!trav.allowed) {
                     res.statusCode = 403;
                     res.setHeader?.('Content-Type', 'application/json');
@@ -428,15 +451,17 @@ export class RookPhaseGuard {
             try {
                 const url = new URL(request.url);
                 const route = `${request.method} ${url.pathname}`;
-                const decodedSearch = decodeURIComponent(url.search);
-                const sqli = this.evaluateSql(decodedSearch, route);
+                const rawTarget = url.pathname + url.search;
+                const decodedTarget = RookPhaseGuard.safePercentDecode(rawTarget);
+                const inspected = `${rawTarget} ${decodedTarget}`;
+                const sqli = this.evaluateSql(inspected, route);
                 if (!sqli.allowed) {
                     return new Response(JSON.stringify({ error: 'blocked_by_rookphase_guard', ruleId: sqli.ruleId }), {
                         status: 403,
                         headers: { 'Content-Type': 'application/json' },
                     });
                 }
-                const trav = this.evaluatePathTraversal(decodeURIComponent(url.pathname + url.search), route);
+                const trav = this.evaluatePathTraversal(inspected, route);
                 if (!trav.allowed) {
                     return new Response(JSON.stringify({ error: 'blocked_by_rookphase_guard', ruleId: trav.ruleId }), {
                         status: 403,
@@ -458,8 +483,8 @@ export class RookPhaseGuard {
             mode: 'rasp',
             symbol_or_route: route,
             category: 'heartbeat',
-            total_requests: 1,
-            symbol_executions: 1,
+            total_requests: 0,
+            symbol_executions: 0,
             sink_taint_hits: 0,
             guard_connected: true,
             eval_latency_us: 0,

@@ -138,8 +138,8 @@ class RookPhaseGuard:
             "mode": "rasp",
             "category": "heartbeat",
             "symbol_or_route": route,
-            "total_requests": 1,
-            "symbol_executions": 1,
+            "total_requests": 0,
+            "symbol_executions": 0,
             "sink_taint_hits": 0,
             "eval_latency_us": 0,
         }
@@ -230,6 +230,16 @@ class RookPhaseGuard:
         )
 
 
+def _lenient_decode(raw: str) -> str:
+    cur = raw
+    for _ in range(2):
+        nxt = urllib.parse.unquote_plus(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 class ASGIGuardMiddleware:
     """Zero-dependency ASGI middleware for FastAPI / Starlette / Litestar."""
 
@@ -242,11 +252,12 @@ class ASGIGuardMiddleware:
             await self.app(scope, receive, send)
             return
         try:
+            method = str(scope.get("method", "GET"))
             path = str(scope.get("path", "/"))
             qs = (scope.get("query_string") or b"").decode("utf-8", errors="ignore")
-            raw_target = f"{path}?{qs}"
-            decoded_target = urllib.parse.unquote_plus(raw_target)
-            dec = self.guard.inspect_request(path, f"{raw_target} {decoded_target}")
+            raw_target = f"{path}?{qs}" if qs else path
+            decoded_target = _lenient_decode(raw_target)
+            dec = self.guard.inspect_request(f"{method} {path}", f"{raw_target} {decoded_target}")
             if not dec.allowed:
                 body = json.dumps({"error": "blocked_by_rookphase_guard", "category": dec.category}).encode("utf-8")
                 await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
@@ -256,3 +267,31 @@ class ASGIGuardMiddleware:
             # Strict fail-open invariant
             pass
         await self.app(scope, receive, send)
+
+
+class WSGIGuardMiddleware:
+    """Zero-dependency WSGI middleware for Flask / Django / Gunicorn."""
+
+    def __init__(self, app: Callable[..., Any], guard: RookPhaseGuard) -> None:
+        self.app = app
+        self.guard = guard
+
+    def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> Any:
+        try:
+            method = str(environ.get("REQUEST_METHOD", "GET"))
+            path = str(environ.get("PATH_INFO", "/"))
+            qs = str(environ.get("QUERY_STRING", ""))
+            raw_target = f"{path}?{qs}" if qs else path
+            decoded_target = _lenient_decode(raw_target)
+            dec = self.guard.inspect_request(f"{method} {path}", f"{raw_target} {decoded_target}")
+            if not dec.allowed:
+                body = json.dumps({"error": "blocked_by_rookphase_guard", "category": dec.category}).encode("utf-8")
+                start_response(
+                    "403 Forbidden",
+                    [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
+                )
+                return [body]
+        except Exception:
+            # Strict fail-open invariant
+            pass
+        return self.app(environ, start_response)

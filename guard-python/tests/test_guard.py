@@ -2,7 +2,7 @@ import os
 import threading
 import unittest
 
-from rookphase_guard import GuardConfig, RookPhaseGuard
+from rookphase_guard import ASGIGuardMiddleware, GuardConfig, RookPhaseGuard, WSGIGuardMiddleware
 
 
 class TestPythonGuard(unittest.TestCase):
@@ -56,6 +56,21 @@ class TestPythonGuard(unittest.TestCase):
         self.assertTrue(sqli, f"Expected monitored sqli event, got {events}")
         self.assertIs(sqli[0]["blocked"], False)
         self.assertGreaterEqual(sqli[0]["eval_latency_us"], 1)
+
+    def test_wsgi_middleware_blocks_malformed_percent_and_allows_clean(self) -> None:
+        g = RookPhaseGuard(GuardConfig(service="flask-app", mode="block", guard_key=""))
+
+        def inner_app(_env, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+        mw = WSGIGuardMiddleware(inner_app, g)
+        statuses = []
+        mw({"REQUEST_METHOD": "GET", "PATH_INFO": "/s", "QUERY_STRING": "q=1%20union%20select%201%"}, lambda s, _h: statuses.append(s))
+        self.assertEqual(statuses[-1], "403 Forbidden")
+
+        mw({"REQUEST_METHOD": "GET", "PATH_INFO": "/health", "QUERY_STRING": "ok=1"}, lambda s, _h: statuses.append(s))
+        self.assertEqual(statuses[-1], "200 OK")
 
 
 if __name__ == "__main__":

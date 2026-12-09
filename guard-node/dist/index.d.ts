@@ -85,6 +85,8 @@ export declare class RookPhaseGuard {
     evaluateSsrf(targetUrl: string, routeOrSink?: string): GuardDecision;
     evaluatePathTraversal(inputPath: string, routeOrSink?: string): GuardDecision;
     evaluateAiPrompt(prompt: string, routeOrSink?: string): GuardDecision;
+    /** Lenient percent-decoder that never throws on stray `%` characters and handles double-encoding. */
+    private static safePercentDecode;
     /** Node / Express / Connect middleware with strict fail-open guarantees. */
     middleware(): (req: {
         method?: string;
