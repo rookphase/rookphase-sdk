@@ -1,0 +1,10 @@
+[package]
+name = "rookguard-core"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "RookPhase Castle Guard native Rust core with C-ABI FFI exports for .NET, Ruby, PHP, and native runtimes"
+
+[lib]
+name = "rookguard_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
